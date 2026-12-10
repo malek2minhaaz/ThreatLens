@@ -24,7 +24,7 @@ from ..schemas import (
 )
 from ..services import heuristics, metadata as meta
 from ..services.phishing_analyzer import analyze_phishing
-from ..services.rate_limit import tool_limiter
+from ..services.rate_limit import analyze_limiter, tool_limiter
 from ..services.risk_scoring import compute_risk
 from ..services.scanner import scan_url
 from ..services.url_parser import parse_url
@@ -262,9 +262,12 @@ def analyze_email_headers(content: str) -> dict:
 @router.post("/api/phishing/headers", summary="Analyze raw email headers for spoofing")
 def analyze_headers_endpoint(
     payload: HeadersRequest,
+    request: Request,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
+    if not analyze_limiter.allow(f"analyze:{_client_ip(request)}"):
+        raise HTTPException(status_code=429, detail="Too many analyses. Try again later.")
     result = analyze_email_headers(payload.content)
 
     record = PhishingAnalysis(
@@ -318,7 +321,9 @@ async def sender_check_endpoint(
         raise HTTPException(status_code=400, detail="Could not extract a domain from that sender.")
 
     try:
-        parsed = parse_url("http://" + domain)
+        # Parse as https:// so the scheme itself is not scored as a flaw — this
+        # endpoint judges the domain, not whether it serves plain HTTP.
+        parsed = parse_url("https://" + domain)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"Invalid domain: {exc}") from exc
 

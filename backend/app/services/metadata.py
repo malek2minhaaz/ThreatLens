@@ -21,14 +21,16 @@ import ssl
 import socket
 
 import requests
-from urllib.parse import urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 from ..config import settings
-from .url_parser import ParsedUrl
+from .url_parser import ParsedUrl, parse_ip_literal
 
 _WHOIS_TIMEOUT = 12
+_RDAP_TIMEOUT = 8
 _SSL_TIMEOUT = 8
 _HTTP_TIMEOUT = 12
+_MAX_REDIRECTS = 5
 _UA = (
     "Mozilla/5.0 (compatible; ThreatLens/1.0; +https://github.com/threatlens)"
 )
@@ -45,11 +47,10 @@ def _blocked_target(host: str) -> str | None:
     loopback, link-local, RFC1918, CGNAT, multicast, reserved and unspecified
     addresses are refused, both as literal IPs and via DNS resolution.
     """
-    try:
-        ip = ipaddress.ip_address(host.strip("[]"))
-        return _classify_ip(ip)
-    except ValueError:
-        pass  # not a literal IP — resolve below
+    # Literal IPs (including decimal/hex/octal obfuscation like 2130706433)
+    literal = parse_ip_literal(host.strip())
+    if literal is not None:
+        return _classify_ip(ipaddress.ip_address(literal))
 
     try:
         infos = socket.getaddrinfo(host, None)
@@ -90,10 +91,12 @@ def _classify_ip(ip) -> str | None:
 
 def fetch_whois(p: ParsedUrl) -> dict:
     """
-    Query WHOIS for the registrable domain.
+    Resolve registration data for the registrable domain.
 
-    Returns a dict with creation_date, age_days, registrar and nameservers,
-    or ``{"available": False, "error": "..."}`` when the lookup fails.
+    RDAP over HTTPS is tried first (fast, structured, and unaffected by
+    firewalls that drop the WHOIS port); ``python-whois`` on port 43 is the
+    fallback for registries without RDAP. Both degrade to
+    ``{"available": False, "error": ...}`` instead of raising.
 
     Compatible with both python-whois APIs in the wild:
       * ``whois.query(domain)`` (classic 0.8.x)
@@ -103,6 +106,13 @@ def fetch_whois(p: ParsedUrl) -> dict:
     if not p.registrable or p.is_ip:
         result["error"] = "WHOIS requires a registrable domain (IP addresses have none)."
         return result
+
+    try:
+        rdap = _rdap_lookup(p.registrable)
+    except Exception:  # noqa: BLE001 - RDAP is best-effort, WHOIS is the fallback
+        rdap = None
+    if rdap is not None:
+        return rdap
 
     try:
         import whois  # python-whois — optional dependency, degrade if missing
@@ -123,12 +133,20 @@ def fetch_whois(p: ParsedUrl) -> dict:
         created = _first_date(_attr(w, "creation_date"))
         expired = _first_date(_attr(w, "expiration_date"))
 
+        registrar = _first_str(_attr(w, "registrar"))
+        nameservers = _first_str(_attr(w, "name_servers"), many=True)[:5]
+        if created is None and registrar is None and not nameservers:
+            # Registry unreachable or returned an empty record: report it as an
+            # unavailable lookup instead of pretending to have data.
+            result["error"] = "WHOIS registry returned no data for this domain."
+            return result
+
         result.update({
             "available": True,
-            "registrar": _first_str(_attr(w, "registrar")),
+            "registrar": registrar,
             "creation_date": created.isoformat() if created else None,
             "expiration_date": expired.isoformat() if expired else None,
-            "name_servers": _first_str(_attr(w, "name_servers"), many=True)[:5],
+            "name_servers": nameservers,
             "status": _first_str(_attr(w, "status"), many=True)[:5],
         })
 
@@ -147,6 +165,66 @@ def fetch_whois(p: ParsedUrl) -> dict:
     return result
 
 
+def _rdap_lookup(domain: str) -> dict | None:
+    """Fetch registration data from RDAP; None when unavailable."""
+    url = f"https://rdap.org/domain/{quote(domain, safe='')}"
+    resp = requests.get(
+        url,
+        timeout=_RDAP_TIMEOUT,
+        headers={"User-Agent": _UA, "Accept": "application/rdap+json"},
+        allow_redirects=True,
+    )
+    if resp.status_code != 200:
+        return None
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    events = {
+        e.get("eventAction"): e.get("eventDate")
+        for e in data.get("events", [])
+        if isinstance(e, dict) and e.get("eventAction")
+    }
+    created = _first_date(events.get("registration"))
+    expired = _first_date(events.get("expiration"))
+    registrar = None
+    for entity in data.get("entities", []):
+        if not isinstance(entity, dict) or "registrar" not in (entity.get("roles") or []):
+            continue
+        vcard = entity.get("vcardArray") or [None, []]
+        for field in vcard[1] if len(vcard) > 1 else []:
+            if isinstance(field, list) and field and field[0] == "fn" and len(field) > 3:
+                registrar = str(field[3])
+                break
+        if registrar:
+            break
+
+    if created is None and registrar is None:
+        return None
+
+    result: dict = {
+        "available": True,
+        "source": "rdap",
+        "error": None,
+        "registrar": registrar,
+        "creation_date": created.isoformat() if created else None,
+        "expiration_date": expired.isoformat() if expired else None,
+        "name_servers": [
+            n["ldhName"] for n in data.get("nameservers", [])
+            if isinstance(n, dict) and n.get("ldhName")
+        ][:5],
+        "status": [str(s) for s in (data.get("status") or [])][:5],
+    }
+    if created is not None:
+        age = dt.datetime.now(dt.timezone.utc) - created
+        result["age_days"] = max(0, age.days)
+        result["age_display"] = human_age(age.days)
+    return result
+
+
 def _attr(obj, name):
     """Read an attribute whether it is a dataclass-like object or a dict."""
     if isinstance(obj, dict):
@@ -156,9 +234,11 @@ def _attr(obj, name):
 
 def _first_str(value, many: bool = False):
     """Normalise possibly-list values from whois into str or list[str]."""
+    if value is None:
+        return [] if many else None
     if isinstance(value, (list, tuple, set)):
         return [str(v) for v in value if v] if many else (str(value[0]) if value else None)
-    return value if value is None else str(value)
+    return [str(value)] if many else str(value)
 
 
 def _first_date(value) -> dt.datetime | None:
@@ -280,40 +360,82 @@ def fetch_ssl(p: ParsedUrl) -> dict:
 # ---------------------------------------------------------------------------
 
 def fetch_http(p: ParsedUrl) -> dict:
-    """Fetch headers + follow redirects; capture status, chain and final host."""
+    """
+    Fetch headers and walk the redirect chain hop by hop.
+
+    Redirects are followed manually (``allow_redirects=False``) so that every
+    hop is vetted by the SSRF guard *before* it is requested — otherwise a
+    public URL such as a shortener could redirect the scanner into the local
+    network or a cloud metadata endpoint.
+    """
     result: dict = {"available": False, "error": None}
     if (blocked := _blocked_target(p.host)) is not None:
         result["error"] = f"Refused internal target: {blocked}"
         return result
+    current = p.normalized
+    chain: list[str] = []
     try:
-        # stream=True + immediate close → we only consume the headers, never
-        # download the body (a malicious URL could point at a multi-GB file).
-        resp = requests.get(
-            p.normalized,
-            timeout=_HTTP_TIMEOUT,
-            allow_redirects=True,
-            headers={"User-Agent": _UA, "Accept": "*/*"},
-            verify=True,
-            stream=True,
-        )
-        chain = [h.url for h in resp.history] + [resp.url]
-        final_host = urlparse(resp.url).hostname or p.host
-        redirect_blocked = (
-            final_host != p.host and _blocked_target(final_host) is not None
-        )
-        result.update({
-            "available": True,
-            "status_code": resp.status_code,
-            "final_url": resp.url,
-            "final_host": final_host,
-            "redirect_count": len(resp.history),
-            "redirect_chain": chain,
-            "server_header": resp.headers.get("Server"),
-            "content_type": resp.headers.get("Content-Type"),
-            "final_domain_changed": final_host != p.host,
-            "redirect_to_internal": redirect_blocked,
-        })
-        resp.close()
+        for _hop in range(_MAX_REDIRECTS + 1):
+            # stream=True + immediate close → we only consume the headers, never
+            # download the body (a malicious URL could point at a multi-GB file).
+            resp = requests.get(
+                current,
+                timeout=_HTTP_TIMEOUT,
+                allow_redirects=False,
+                headers={"User-Agent": _UA, "Accept": "*/*"},
+                verify=True,
+                stream=True,
+            )
+            chain.append(resp.url)
+            location = resp.headers.get("Location")
+            if location and 300 <= resp.status_code < 400 and resp.status_code != 304:
+                nxt = urljoin(resp.url, location)
+                resp.close()
+                nxt_parsed = urlparse(nxt)
+                nxt_host = nxt_parsed.hostname or ""
+                # Only http(s) hops are ever contacted, and never an internal one
+                blocked = _blocked_target(nxt_host) if nxt_host else "missing host"
+                if nxt_parsed.scheme.lower() not in ("http", "https"):
+                    blocked = f"unsupported redirect scheme '{nxt_parsed.scheme}'"
+                if blocked:
+                    result.update({
+                        "available": True,
+                        "status_code": resp.status_code,
+                        "final_url": nxt,
+                        "final_host": nxt_host or None,
+                        "redirect_count": len(chain) - 1,
+                        "redirect_chain": chain + [nxt],
+                        "final_domain_changed": nxt_host != p.host,
+                        "redirect_to_internal": True,
+                        "error": None,
+                        "blocked_redirect": nxt,
+                        "blocked_reason": blocked,
+                    })
+                    return result
+                current = nxt
+                continue
+
+            final_host = urlparse(resp.url).hostname or p.host
+            result.update({
+                "available": True,
+                "status_code": resp.status_code,
+                "final_url": resp.url,
+                "final_host": final_host,
+                "redirect_count": len(chain) - 1,
+                "redirect_chain": chain,
+                "server_header": resp.headers.get("Server"),
+                "content_type": resp.headers.get("Content-Type"),
+                "final_domain_changed": final_host != p.host,
+                "redirect_to_internal": False,
+            })
+            resp.close()
+            return result
+
+        result.update({"available": True, "error": "too_many_redirects",
+                       "redirect_count": _MAX_REDIRECTS, "redirect_chain": chain,
+                       "final_url": current, "final_host": urlparse(current).hostname,
+                       "final_domain_changed": urlparse(current).hostname != p.host,
+                       "redirect_to_internal": False})
         return result
     except requests.exceptions.SSLError:
         result["error"] = "SSL verification failed while fetching the URL."
@@ -382,10 +504,12 @@ def domain_age_finding(whois: dict) -> dict | None:
 def ssl_finding(ssl_info: dict, p: ParsedUrl) -> dict | None:
     """Translate SSL inspection results into a risk finding."""
     if not p.has_https:
+        # The missing-HTTPS penalty is applied by the heuristics check; here it
+        # is only an explanation of why no certificate was inspected.
         return {
             "label": "Site not served over HTTPS",
-            "points": -5,
-            "severity": "low",
+            "points": 0,
+            "severity": "info",
             "detail": "No TLS inspection performed because the URL uses http://.",
         }
     if not ssl_info.get("available"):

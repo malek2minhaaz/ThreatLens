@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from ..database import SessionLocal, get_db
@@ -13,6 +13,7 @@ from ..models import ScanRecord, User
 from ..schemas import BulkScanRequest, ScanRequest
 from ..services.rate_limit import scan_limiter
 from ..services.scanner import InvalidURLError, scan_url
+from .webhooks import fire_webhooks
 
 router = APIRouter(tags=["scanner"])
 
@@ -51,6 +52,7 @@ def _persist_scan(db: Session, user: User, result: dict) -> int:
 async def scan_url_endpoint(
     payload: ScanRequest,
     request: Request,
+    background: BackgroundTasks,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
@@ -73,6 +75,21 @@ async def scan_url_endpoint(
         raise HTTPException(status_code=500, detail=f"Scan failed: {exc}") from exc
 
     result["scan_id"] = _persist_scan(db, user, result)
+
+    # Notify webhook subscribers (delivery happens after the response is sent)
+    event = "scan.dangerous" if result["verdict"] == "DANGEROUS" else "scan.completed"
+    background.add_task(
+        fire_webhooks,
+        user.id,
+        event,
+        {
+            "scan_id": result["scan_id"],
+            "url": result["request"]["normalized_url"],
+            "risk_score": result["risk_score"],
+            "verdict": result["verdict"],
+            "risk_level": result["risk_level"],
+        },
+    )
     return result
 
 
@@ -90,6 +107,13 @@ async def scan_bulk_endpoint(
     urls = list(dict.fromkeys(u.strip() for u in payload.urls if u.strip()))[:MAX_BULK_URLS]
     if not urls:
         raise HTTPException(status_code=422, detail="Provide at least one URL to scan.")
+
+    # A bulk request is charged one scan-quota hit per URL it contains.
+    if not scan_limiter.consume(f"scan:{user.id}", len(urls)):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many scan requests. Try again later.",
+        )
 
     semaphore = asyncio.Semaphore(BULK_CONCURRENCY)
 

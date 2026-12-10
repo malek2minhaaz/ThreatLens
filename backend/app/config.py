@@ -29,7 +29,7 @@ class Settings:
 
     # Server
     HOST: str = os.getenv("HOST", "0.0.0.0")
-    PORT: int = int(os.getenv("PORT", "8000"))
+    PORT: int = int(os.getenv("PORT", "8010"))
 
     # Admin: username that is auto-promoted to admin at startup (optional)
     ADMIN_USERNAME: str = os.getenv("ADMIN_USERNAME", "").strip()
@@ -39,12 +39,19 @@ class Settings:
     GOOGLE_SAFE_BROWSING_API_KEY: str = os.getenv("GOOGLE_SAFE_BROWSING_API_KEY", "").strip()
     PHISHTANK_API_KEY: str = os.getenv("PHISHTANK_API_KEY", "").strip()
 
-    # CORS origins (comma-separated, or * for dev)
+    # CORS origins (comma-separated). Credentials are only allowed when the
+    # list is explicit — "*" is treated as public, non-credentialed access.
     CORS_ORIGINS: list[str] = [
         o.strip()
-        for o in os.getenv("CORS_ORIGINS", "*").split(",")
+        for o in os.getenv(
+            "CORS_ORIGINS", "http://localhost:8010,http://127.0.0.1:8010"
+        ).split(",")
         if o.strip()
     ]
+
+    @property
+    def cors_allow_credentials(self) -> bool:
+        return "*" not in self.CORS_ORIGINS
 
     # Admin email for notifications (optional)
     ADMIN_EMAIL: str = os.getenv("ADMIN_EMAIL", "").strip()

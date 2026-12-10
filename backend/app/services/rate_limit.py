@@ -18,13 +18,18 @@ class SlidingWindowLimiter:
         self._lock = Lock()
 
     def allow(self, key: str) -> bool:
+        return self.consume(key)
+
+    def consume(self, key: str, amount: int = 1) -> bool:
+        """Reserve `amount` hits; False when that would exceed the window."""
+        amount = max(1, amount)
         now = time.monotonic()
         with self._lock:
             window_start = now - self.window_seconds
             self._hits[key] = [t for t in self._hits[key] if t > window_start]
-            if len(self._hits[key]) >= self.max_attempts:
+            if len(self._hits[key]) + amount > self.max_attempts:
                 return False
-            self._hits[key].append(now)
+            self._hits[key].extend([now] * amount)
             return True
 
     def reset(self, key: str) -> None:
@@ -37,5 +42,7 @@ class SlidingWindowLimiter:
 login_limiter = SlidingWindowLimiter(max_attempts=10, window_seconds=900)
 register_limiter = SlidingWindowLimiter(max_attempts=5, window_seconds=3600)
 tool_limiter = SlidingWindowLimiter(max_attempts=30, window_seconds=3600)
-# Scan endpoints: 20 scans / hour per user (higher limit for bulk)
+# Scan endpoints: 20 scans / hour per user (bulk charges one hit per URL)
 scan_limiter = SlidingWindowLimiter(max_attempts=20, window_seconds=3600)
+# Content analysis is cheap but still worth bounding (per IP)
+analyze_limiter = SlidingWindowLimiter(max_attempts=60, window_seconds=3600)

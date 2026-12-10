@@ -73,21 +73,76 @@ def normalize_url(raw: str) -> str:
     return url
 
 
-def is_ip_address(host: str) -> tuple[bool, int | None]:
+def parse_ip_literal(host: str) -> str | None:
     """
-    Return (True, version) when `host` is a literal IPv4/IPv6 address.
-
-    IPv6 literals may arrive wrapped in brackets, e.g. ``[::1]:8080``.
+    Canonicalise a host that is an IPv4/IPv6 literal, including the obfuscated
+    integer forms browsers still accept (``2130706433``, ``0x7f000001``,
+    ``0177.0.0.1``, ``127.1``). Returns the canonical address string, or None
+    when the host is not an IP literal at all.
     """
     candidate = host
     bracket = _IPV6_BRACKET_RE.match(host)
     if bracket:
         candidate = bracket.group(1)
     try:
-        ip = ipaddress.ip_address(candidate)
-        return True, ip.version
+        return str(ipaddress.ip_address(candidate))
     except ValueError:
+        pass
+    return _parse_legacy_ipv4(candidate)
+
+
+def _parse_legacy_ipv4(host: str) -> str | None:
+    """
+    Parse inet_aton-style IPv4 forms: decimal/hex/octal parts, 1-4 components,
+    where a single component is a 32-bit integer (``http://2130706433/``).
+    """
+    parts = host.split(".")
+    if not 1 <= len(parts) <= 4:
+        return None
+    numbers: list[int] = []
+    for part in parts:
+        if not part or len(part) > 10:
+            return None
+        try:
+            if part[:2].lower() == "0x":
+                numbers.append(int(part[2:] or "0", 16))
+            elif len(part) > 1 and part[0] == "0":
+                numbers.append(int(part, 8))
+            elif part.isdigit():
+                numbers.append(int(part, 10))
+            else:
+                return None
+        except ValueError:
+            return None
+    if any(n < 0 for n in numbers):
+        return None
+    if len(numbers) == 1:
+        if numbers[0] > 0xFFFFFFFF:
+            return None
+        return str(ipaddress.IPv4Address(numbers[0]))
+    head, last = numbers[:-1], numbers[-1]
+    if any(n > 255 for n in head):
+        return None
+    if last >= 256 ** (4 - len(head)):
+        return None
+    value = 0
+    for n in head:
+        value = value * 256 + n
+    value = value * (256 ** (4 - len(head))) + last
+    return str(ipaddress.IPv4Address(value))
+
+
+def is_ip_address(host: str) -> tuple[bool, int | None]:
+    """
+    Return (True, version) when `host` is a literal IPv4/IPv6 address.
+
+    IPv6 literals may arrive wrapped in brackets, e.g. ``[::1]:8080``. Obfuscated
+    IPv4 forms (decimal, hex, octal, short) are recognised as IPs too.
+    """
+    literal = parse_ip_literal(host)
+    if literal is None:
         return False, None
+    return True, ipaddress.ip_address(literal).version
 
 
 def entropy(text: str) -> float:

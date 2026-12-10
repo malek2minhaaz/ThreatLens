@@ -19,6 +19,7 @@ from ..schemas import (
 )
 from ..services.rate_limit import login_limiter, register_limiter
 from ..services.security import hash_password, new_bearer_token, verify_password
+from .audit import log_action
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -75,6 +76,7 @@ def register(
     db.add(user)
     db.commit()
     db.refresh(user)
+    log_action(db, user, "auth.register", f"username={user.username}", ip=_client_ip(request))
 
     return {"token": _issue_token(db, user), "user": _public_user(user)}
 
@@ -92,6 +94,13 @@ def login(
         or_(func.lower(User.username) == identifier, User.email == identifier)
     ).first()
     if user is None or not verify_password(payload.password, user.password_hash):
+        log_action(
+            db,
+            user,
+            "auth.login_failed",
+            f"identifier={identifier}",
+            ip=_client_ip(request),
+        )
         raise HTTPException(status_code=401, detail="Invalid credentials.")
 
     # Purge this user's expired tokens so auth_tokens doesn't grow unboundedly
@@ -101,6 +110,7 @@ def login(
     db.commit()
 
     login_limiter.reset(_client_ip(request))
+    log_action(db, user, "auth.login", f"username={user.username}", ip=_client_ip(request))
     return {"token": _issue_token(db, user), "user": _public_user(user)}
 
 
@@ -109,6 +119,7 @@ _bearer = HTTPBearer(auto_error=False)
 
 @router.post("/logout", summary="Invalidate the current token")
 def logout(
+    request: Request,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
@@ -118,6 +129,7 @@ def logout(
             AuthToken.token == credentials.credentials, AuthToken.user_id == user.id
         ).delete()
         db.commit()
+    log_action(db, user, "auth.logout", f"username={user.username}", ip=_client_ip(request))
     return {"detail": "Logged out."}
 
 
@@ -148,13 +160,16 @@ def update_me(
 @router.post("/change-password", summary="Change the account password")
 def change_password(
     payload: ChangePasswordRequest,
+    request: Request,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
     if not verify_password(payload.current_password, user.password_hash):
+        log_action(db, user, "auth.password_change_failed", ip=_client_ip(request))
         raise HTTPException(status_code=400, detail="Current password is incorrect.")
     user.password_hash = hash_password(payload.new_password)
     # Invalidate all existing sessions for safety
     db.query(AuthToken).filter(AuthToken.user_id == user.id).delete()
     db.commit()
+    log_action(db, user, "auth.password_change", ip=_client_ip(request))
     return {"detail": "Password updated. Please sign in again."}
